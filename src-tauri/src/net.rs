@@ -25,7 +25,14 @@ pub fn client() -> reqwest::Client {
 }
 
 pub async fn get_json(c: &reqwest::Client, url: &str) -> Result<Value> {
-    Ok(c.get(url).send().await?.error_for_status()?.json().await.with_context(|| url.to_string())?)
+    let once = || async { Ok::<Value, anyhow::Error>(c.get(url).send().await?.error_for_status()?.json().await?) };
+    for wait in [1, 3] {
+        if let Ok(v) = once().await {
+            return Ok(v);
+        }
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+    }
+    once().await.with_context(|| url.to_string())
 }
 
 /// One file to have on disk. `verify` forces a sha1 check even when the size matches.
@@ -144,12 +151,13 @@ pub async fn download_all(app: &AppHandle, c: &reqwest::Client, label: &str, job
                     loop {
                         match fetch(c, &job, &bytes).await {
                             Ok(()) => break,
-                            Err(e) if tries >= 2 => {
+                            Err(e) if tries >= 4 => {
                                 return Err(e.context(format!("โหลดไม่สำเร็จ: {}", job.url)));
                             }
                             Err(_) => tries += 1,
                         }
-                        tokio::time::sleep(Duration::from_millis(500 * tries)).await;
+                        // 1, 2, 4, 8 s: rides out a short network drop instead of failing the launch
+                        tokio::time::sleep(Duration::from_secs(1 << (tries - 1))).await;
                     }
                 }
                 done.fetch_add(1, Relaxed);

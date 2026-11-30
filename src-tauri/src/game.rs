@@ -244,6 +244,23 @@ async fn pack_jobs(c: &reqwest::Client, url: &str, game_dir: &Path, jobs: &mut V
 }
 
 /// Mods the server no longer ships would load anyway and crash the game.
+/// Mod setup runs on a thread pool, and some mods (xaerolib, creativecore) race there:
+/// "duplicate packet channel" / "Key already registered" at random, gone on the next launch.
+/// One thread makes setup sequential. Prepended: fml.toml ends with a [dependencyOverrides] table.
+fn single_thread_fml(cur: &str) -> String {
+    let rest: Vec<&str> = cur.lines().filter(|l| !l.trim_start().starts_with("maxThreads")).collect();
+    format!("maxThreads = 1\n{}\n", rest.join("\n"))
+}
+
+#[test]
+fn fml_forced_single_thread() {
+    let out = single_thread_fml("earlyWindowControl = true\nmaxThreads = -1\n\n[dependencyOverrides]\n");
+    assert!(out.starts_with("maxThreads = 1\n"));
+    assert_eq!(out.matches("maxThreads").count(), 1);
+    assert!(out.contains("[dependencyOverrides]"));
+    assert_eq!(single_thread_fml(""), "maxThreads = 1\n\n");
+}
+
 fn remove_stale_mods(game_dir: &Path, wanted: &HashSet<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(game_dir.join("mods")) else { return };
     for e in rd.flatten() {
@@ -383,6 +400,9 @@ pub async fn prepare(app: &AppHandle, root: &Path, req: &Request, player: &Playe
         let _ = std::fs::write(runtime.join(".ok2"), "");
     }
     remove_stale_mods(&game_dir, &wanted);
+    let fml = game_dir.join("config").join("fml.toml");
+    std::fs::create_dir_all(fml.parent().unwrap())?;
+    std::fs::write(&fml, single_thread_fml(&std::fs::read_to_string(&fml).unwrap_or_default()))?;
 
     // merge loader profile on top of vanilla
     let (version_name, main_class, libs, jvm, game) = if neo {
