@@ -265,6 +265,10 @@ async fn launch(app: &AppHandle, raw: &str) -> anyhow::Result<()> {
             .await?;
         let bytes = std::fs::read(&log).unwrap_or_default();
         let run = String::from_utf8_lossy(bytes.get(start..).unwrap_or_default());
+        #[cfg(windows)]
+        if status.code().is_some_and(|c| c < 0) {
+            write_log(&log, &faulting_module().await);
+        }
         if retried || status.success() || !load_race(&run, status.code()) {
             break status;
         }
@@ -284,6 +288,24 @@ async fn launch(app: &AppHandle, raw: &str) -> anyhow::Result<()> {
         anyhow::bail!("เกมปิดตัวเองผิดปกติ ({status}) ดูรายละเอียดใน {}", log.display());
     }
     Ok(())
+}
+
+/// Native crashes (0xc0000374, 0xc0000005) leave no Java stack trace; Windows Error Reporting
+/// still records which dll crashed (event 1000), which tells a GPU driver from a mod's native code.
+#[cfg(windows)]
+async fn faulting_module() -> String {
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await; // WER writes the event shortly after exit
+    let out = tokio::process::Command::new("wevtutil")
+        .args(["qe", "Application", "/q:*[System[(EventID=1000)]]", "/c:3", "/rd:true", "/f:text"])
+        .creation_flags(0x0800_0000)
+        .output()
+        .await;
+    let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let event = text.split("Event[").find(|e| e.contains("javaw.exe")).unwrap_or_default();
+    // only the crash lines: the event also names the Windows user and SID, and this log is sent to admins
+    let keep = ["Date:", "Faulting module name:", "Exception code:", "Faulting module path:"];
+    let lines: Vec<&str> = event.lines().map(str::trim).filter(|l| keep.iter().any(|k| l.starts_with(k))).collect();
+    format!("\n[windows-event] {}\n", if lines.is_empty() { "not found".into() } else { lines.join(" | ") })
 }
 
 /// Mods that race each other during setup (it runs on Minecraft's worker threads) crash at random
