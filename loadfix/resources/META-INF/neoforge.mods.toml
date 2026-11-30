@@ -1,0 +1,19 @@
+modLoader = "lowcodefml"
+loaderVersion = "[1,)"
+license = "MIT"
+
+[[mods]]
+modId = "starlink_loadfix"
+version = "1.0.0"
+displayName = "Starlink Load Fix"
+description = "Added by Starlink Launcher: stops NeoForge from running mod setup twice when a resource reload overlaps startup."
+
+[[mixins]]
+config = "starlink_loadfix.mixins.json"
+
+[[dependencies.starlink_loadfix]]
+modId = "neoforge"
+type = "required"
+versionRange = "[21.1,21.2)"
+ordering = "NONE"
+side = "CLIENT"

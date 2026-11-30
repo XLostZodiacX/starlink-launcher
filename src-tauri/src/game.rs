@@ -383,6 +383,10 @@ pub async fn prepare(app: &AppHandle, root: &Path, req: &Request, player: &Playe
         let _ = std::fs::write(runtime.join(".ok2"), "");
     }
     remove_stale_mods(&game_dir, &wanted);
+    if neo && req.loader.build.starts_with("21.1.") {
+        // stops NeoForge 1.21.1 from running mod setup twice (random creativecore/xaero crashes), see loadfix/
+        let _ = std::fs::write(game_dir.join("mods").join("starlink-loadfix.jar"), include_bytes!("../../loadfix/starlink-loadfix.jar"));
+    }
 
     // merge loader profile on top of vanilla
     let (version_name, main_class, libs, jvm, game) = if neo {

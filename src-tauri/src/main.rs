@@ -289,7 +289,8 @@ async fn launch(app: &AppHandle, raw: &str) -> anyhow::Result<()> {
 /// Mods that race each other during setup (it runs on Minecraft's worker threads) crash at random
 /// and load fine on the next try. True when this run died that way before reaching the menu.
 fn load_race(run: &str, code: Option<i32>) -> bool {
-    const LOADED: &[&str] = &["Sound engine started", "Connecting to"];
+    // NeoForge reports setup failures only after the resource reload, i.e. after "Sound engine started"
+    let (loaded, joined) = (run.contains("Sound engine started"), run.contains("Connecting to"));
     const RACES: &[&str] = &[
         "Key already registered",
         "duplicate packet channel",
@@ -300,7 +301,7 @@ fn load_race(run: &str, code: Option<i32>) -> bool {
     ];
     // Windows reports native crashes (0xc0000374, 0xc0000005...) as negative codes, unix as a signal (None)
     let native = code.map_or(true, |c| c < 0);
-    !LOADED.iter().any(|m| run.contains(m)) && (native || RACES.iter().any(|m| run.contains(m)))
+    !joined && (RACES.iter().any(|m| run.contains(m)) || (native && !loaded))
 }
 
 #[test]
@@ -310,6 +311,8 @@ fn load_race_detection() {
     assert!(load_race(&format!("{setup}duplicate packet channel used: xaeroworldmap:main"), Some(1)));
     assert!(load_race(setup, Some(0xc0000374u32 as i32)));
     assert!(load_race(setup, None));
+    // real order (ERR-FAC491): sound starts, then the setup failure is reported
+    assert!(load_race("Sound engine started\nduplicate packet channel used: xaerolib:main", Some(0xc0000409u32 as i32)));
     // crashes after loading, or ordinary failures, are not retried
     assert!(!load_race("Sound engine started\nlater 0xc0000374", Some(0xc0000374u32 as i32)));
     assert!(!load_race("Connecting to 1.2.3.4\nKey already registered", Some(-1)));
