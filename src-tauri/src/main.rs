@@ -246,20 +246,31 @@ async fn launch(app: &AppHandle, raw: &str) -> anyhow::Result<()> {
     write_log(&log, &format!("[launch] {} {}\n", p.java.display(), p.args.join(" ").replace(&format!(" {} ", player.token), " *** ")));
     let _ = app.emit("update-message", "กำลังเปิดเกม...");
     // game output goes straight to the file: the launcher never sits between the game and its log, so it can't stall it
-    let out = std::fs::OpenOptions::new().create(true).append(true).open(&log)?;
-    let mut child = tokio::process::Command::new(&p.java)
-        .args(&p.args)
-        .current_dir(&p.game_dir)
-        .stdout(out.try_clone()?)
-        .stderr(out)
-        .spawn()?;
-
     // hidden while playing so the launcher's webview doesn't compete with the game for the GPU
     let win = app.get_webview_window("main");
     if let Some(w) = &win {
         let _ = w.hide();
     }
-    let status = child.wait().await?;
+    let mut retried = false;
+    let status = loop {
+        let start = std::fs::metadata(&log).map(|m| m.len() as usize).unwrap_or(0);
+        let out = std::fs::OpenOptions::new().create(true).append(true).open(&log)?;
+        let status = tokio::process::Command::new(&p.java)
+            .args(&p.args)
+            .current_dir(&p.game_dir)
+            .stdout(out.try_clone()?)
+            .stderr(out)
+            .spawn()?
+            .wait()
+            .await?;
+        let bytes = std::fs::read(&log).unwrap_or_default();
+        let run = String::from_utf8_lossy(bytes.get(start..).unwrap_or_default());
+        if retried || status.success() || !load_race(&run, status.code()) {
+            break status;
+        }
+        retried = true;
+        write_log(&log, &format!("\n[exit] {status}\n[retry] crashed while loading mods (random, see load_race): launching again\n"));
+    };
     if let Some(w) = &win {
         let _ = w.show();
         let _ = w.set_focus();
@@ -273,6 +284,36 @@ async fn launch(app: &AppHandle, raw: &str) -> anyhow::Result<()> {
         anyhow::bail!("เกมปิดตัวเองผิดปกติ ({status}) ดูรายละเอียดใน {}", log.display());
     }
     Ok(())
+}
+
+/// Mods that race each other during setup (it runs on Minecraft's worker threads) crash at random
+/// and load fine on the next try. True when this run died that way before reaching the menu.
+fn load_race(run: &str, code: Option<i32>) -> bool {
+    const LOADED: &[&str] = &["Sound engine started", "Connecting to"];
+    const RACES: &[&str] = &[
+        "Key already registered",
+        "duplicate packet channel",
+        "ModList.get()\" is null",
+        "not found in ModList",
+        "FMLCommonSetupEvent event",
+        "FMLClientSetupEvent event",
+    ];
+    // Windows reports native crashes (0xc0000374, 0xc0000005...) as negative codes, unix as a signal (None)
+    let native = code.map_or(true, |c| c < 0);
+    !LOADED.iter().any(|m| run.contains(m)) && (native || RACES.iter().any(|m| run.contains(m)))
+}
+
+#[test]
+fn load_race_detection() {
+    let setup = "[Worker-Main-8/INFO] Loading XaeroLib common 1/2!\n";
+    assert!(load_race(&format!("{setup}RuntimeException: Key already registered creativecore"), Some(-1)));
+    assert!(load_race(&format!("{setup}duplicate packet channel used: xaeroworldmap:main"), Some(1)));
+    assert!(load_race(setup, Some(0xc0000374u32 as i32)));
+    assert!(load_race(setup, None));
+    // crashes after loading, or ordinary failures, are not retried
+    assert!(!load_race("Sound engine started\nlater 0xc0000374", Some(0xc0000374u32 as i32)));
+    assert!(!load_race("Connecting to 1.2.3.4\nKey already registered", Some(-1)));
+    assert!(!load_race("Could not reserve enough space for object heap", Some(1)));
 }
 
 async fn launch_failed(app: &AppHandle, error: String) {
