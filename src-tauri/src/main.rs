@@ -439,6 +439,12 @@ async fn self_update(app: &AppHandle) -> anyhow::Result<()> {
     app.restart();
 }
 
+async fn proxy_get(url: &str) -> anyhow::Result<(u16, String, Vec<u8>)> {
+    let res = net::client().get(url).send().await?;
+    let ctype = res.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream").to_string();
+    Ok((res.status().as_u16(), ctype, res.bytes().await?.to_vec()))
+}
+
 fn main() {
     // Windows: same folder as the old Electron launcher, so players keep their files and login
     #[cfg(windows)]
@@ -452,6 +458,28 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Shared { root: root.clone(), account: Mutex::new(None), running: AtomicBool::new(false), api: Mutex::new(None) })
         .invoke_handler(tauri::generate_handler![ipc, ping, open_url, open_path])
+        // macOS serves the UI from tauri://localhost, a secure origin, so WebKit blocks every http:// fetch and image
+        // (mixed content) and the server list never loads. bridge.js sends http:// URLs through here instead.
+        .register_asynchronous_uri_scheme_protocol("proxy", |_ctx, req, responder| {
+            let target = reqwest::Url::parse(&req.uri().to_string())
+                .ok()
+                .and_then(|u| u.query_pairs().find(|(k, _)| k == "u").map(|(_, v)| v.into_owned()));
+            tauri::async_runtime::spawn(async move {
+                let res = match target.filter(|t| t.starts_with("http://")) {
+                    Some(t) => proxy_get(&t).await,
+                    None => Err(anyhow::anyhow!("only http:// urls")),
+                };
+                let (status, ctype, body) = res.unwrap_or_else(|e| (502, "text/plain".into(), format!("{e:#}").into_bytes()));
+                responder.respond(
+                    tauri::http::Response::builder()
+                        .status(status)
+                        .header("Content-Type", ctype)
+                        .header("Access-Control-Allow-Origin", "*")
+                        .body(body)
+                        .unwrap(),
+                );
+            });
+        })
         .setup(move |app| {
             let init = format!(
                 "window.__STARLINK__ = {};",
