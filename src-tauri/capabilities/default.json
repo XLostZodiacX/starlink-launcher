@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "Only the launcher UI window; the Microsoft login window gets nothing.",
+  "windows": ["main"],
+  "permissions": ["core:default", "core:window:allow-start-dragging"]
+}
