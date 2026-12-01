@@ -31,6 +31,9 @@ const USER_FILES: &[&str] = &[
     "config/glorycore_brew_skip_confirm",
 ];
 
+/// Top-level instance entries a heavy repair keeps: things the server can't give back.
+const KEEP_ON_WIPE: &[&str] = &["saves", "screenshots", "schematics", "options.txt"];
+
 /// Mojang's names for this OS: (library rule os.name, java-runtime platform, java binary inside the runtime folder)
 #[cfg(windows)]
 const OS: (&str, &str, &str) = ("windows", "windows-x64", "bin/javaw.exe");
@@ -57,6 +60,9 @@ pub struct Request {
     pub loader: Loader,
     #[serde(default)]
     pub repair: bool,
+    /// heavy repair: wipe the instance folder except KEEP_ON_WIPE; the UI sends it together with `repair`
+    #[serde(default)]
+    pub full_repair: bool,
     pub server_version: Value,
     #[serde(rename = "verifyURL")]
     pub verify_url: String,
@@ -244,11 +250,12 @@ async fn pack_jobs(c: &reqwest::Client, url: &str, game_dir: &Path, jobs: &mut V
 }
 
 /// Mods the server no longer ships would load anyway and crash the game.
-fn remove_stale_mods(game_dir: &Path, wanted: &HashSet<PathBuf>) {
+/// Repair also clears non-jar leftovers (.disabled, junk) the server didn't send.
+fn remove_stale_mods(game_dir: &Path, wanted: &HashSet<PathBuf>, repair: bool) {
     let Ok(rd) = std::fs::read_dir(game_dir.join("mods")) else { return };
     for e in rd.flatten() {
         let p = e.path();
-        if p.extension().is_some_and(|x| x == "jar") && !wanted.contains(&p) {
+        if p.is_file() && (repair || p.extension().is_some_and(|x| x == "jar")) && !wanted.contains(&p) {
             let _ = std::fs::remove_file(p);
         }
     }
@@ -343,6 +350,19 @@ pub async fn prepare(app: &AppHandle, root: &Path, req: &Request, player: &Playe
         bail!("ยังไม่รองรับ loader: {}", req.loader.kind);
     }
 
+    if req.full_repair {
+        msg(app, "กำลังล้างไฟล์ instance เก่า...");
+        if let Ok(rd) = std::fs::read_dir(&game_dir) {
+            for e in rd.flatten() {
+                if KEEP_ON_WIPE.iter().any(|k| e.file_name() == *k) {
+                    continue;
+                }
+                let p = e.path();
+                let r = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+                r.with_context(|| format!("ลบไม่ได้ (ปิดเกมก่อน): {}", p.display()))?;
+            }
+        }
+    }
     if req.repair {
         msg(app, "กำลังล้างไฟล์ loader เก่า...");
         let _ = std::fs::remove_dir_all(root.join("versions").join(format!("neoforge-{}", req.loader.build)));
@@ -382,7 +402,7 @@ pub async fn prepare(app: &AppHandle, root: &Path, req: &Request, player: &Playe
     if java_jobs_count > 0 {
         let _ = std::fs::write(runtime.join(".ok2"), "");
     }
-    remove_stale_mods(&game_dir, &wanted);
+    remove_stale_mods(&game_dir, &wanted, req.repair);
     if neo && req.loader.build.starts_with("21.1.") {
         // stops NeoForge 1.21.1 from running mod setup twice (random creativecore/xaero crashes), see loadfix/
         let _ = std::fs::write(game_dir.join("mods").join("starlink-loadfix.jar"), include_bytes!("../../loadfix/starlink-loadfix.jar"));

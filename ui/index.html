@@ -312,7 +312,7 @@
                         </button>
                     </div>
                     <div class="text-sm opacity-50">
-                        เลือก instance ที่ต้องการซ่อมแซมไฟล์หรือดาวน์โหลดใหม่
+                        เลือก instance ที่ต้องการซ่อมแซมหนัก (โหลดใหม่ทั้งหมด)
                     </div>
                     <div class="w-full h-[1px] bg-white/10 mt-1 mb-1"></div>
                     <div id="instance_list_fix" class="flex flex-col gap-2">
@@ -957,7 +957,7 @@
             document.getElementById('_repair_btn').disabled = disabled
         }
 
-        async function instance_repair(name) {
+        async function instance_repair(name, full = true) {
             if (isPlaying) return;
             set_buttons(true)
             document.getElementById('setting').style.display = 'none'
@@ -966,7 +966,7 @@
                 set_buttons(false)
                 return alert("ไม่พบ instance นี้ในระบบกรุณาลองอีกครั้ง")
             }
-            if (!confirm("ซ่อมไฟล์เกม " + select_server.label + "?\n\nจะลบ mods และ loader แล้วโหลดใหม่ทั้งหมด (ใช้เวลาสักครู่)\nเซฟ/การตั้งค่าจะไม่หาย")) return set_buttons(false)
+            if (!confirm((full ? "ซ่อมแซมหนัก " : "ซ่อมแซมเบา ") + select_server.label + "?")) return set_buttons(false)
 
             let server_version
             try {
@@ -981,6 +981,7 @@
                 loader: select_server.loader,
                 isUpdate: true,
                 repair: true,
+                fullRepair: full,
                 serverVersion: server_version,
                 verifyURL: select_server.verify
             }))
@@ -988,7 +989,7 @@
 
         async function select_instance_repair() {
             if (!target_instance) return alert("ไม่พบ instance...")
-            instance_repair(target_instance.name)
+            instance_repair(target_instance.name, false)
         }
 
         async function start_instance() {
