@@ -1,7 +1,8 @@
 use anyhow::{bail, Context, Result};
 use futures::{stream, StreamExt};
 use serde_json::Value;
-use sha1::{Digest, Sha1};
+use sha1::{digest::DynDigest, Digest, Sha1};
+use sha2::Sha256;
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -35,19 +36,27 @@ pub async fn get_json(c: &reqwest::Client, url: &str) -> Result<Value> {
     once().await.with_context(|| url.to_string())
 }
 
-/// One file to have on disk. `verify` forces a sha1 check even when the size matches.
+/// One file to have on disk. `hash` is hex sha1 (40) or sha256 (64); `verify` forces the check even when the size matches.
 pub struct Job {
     pub url: String,
     pub path: PathBuf,
-    pub sha1: Option<String>,
+    pub hash: Option<String>,
     pub size: u64,
     pub verify: bool,
 }
 
-pub fn sha1_file(p: &Path) -> std::io::Result<String> {
+fn hasher(want: &str) -> Box<dyn DynDigest + Send> {
+    if want.len() == 64 {
+        Box::new(Sha256::new())
+    } else {
+        Box::new(Sha1::new())
+    }
+}
+
+pub fn hash_file(p: &Path, want: &str) -> std::io::Result<String> {
     use std::io::Read;
     let mut f = std::fs::File::open(p)?;
-    let mut h = Sha1::new();
+    let mut h = hasher(want);
     let mut buf = vec![0u8; 1 << 16];
     loop {
         let n = f.read(&mut buf)?;
@@ -64,10 +73,10 @@ async fn needs_download(job: &Job) -> bool {
     if job.size > 0 && meta.len() != job.size {
         return true;
     }
-    match (&job.sha1, job.verify) {
+    match (&job.hash, job.verify) {
         (Some(want), true) => {
-            let p = job.path.clone();
-            let got = tokio::task::spawn_blocking(move || sha1_file(&p)).await;
+            let (p, w) = (job.path.clone(), want.clone());
+            let got = tokio::task::spawn_blocking(move || hash_file(&p, &w)).await;
             !matches!(got, Ok(Ok(h)) if h.eq_ignore_ascii_case(want))
         }
         _ => false,
@@ -95,7 +104,7 @@ async fn fetch(c: &reqwest::Client, job: &Job, bytes: &AtomicU64) -> Result<()> 
     let part = part_path(&job.path);
     let mut res = c.get(&job.url).send().await?.error_for_status()?;
     let mut out = tokio::io::BufWriter::new(tokio::fs::File::create(&part).await?);
-    let mut h = Sha1::new();
+    let mut h = hasher(job.hash.as_deref().unwrap_or_default());
     while let Some(chunk) = res.chunk().await? {
         h.update(&chunk);
         out.write_all(&chunk).await?;
@@ -103,7 +112,7 @@ async fn fetch(c: &reqwest::Client, job: &Job, bytes: &AtomicU64) -> Result<()> 
     }
     out.flush().await?;
     drop(out);
-    if let Some(want) = &job.sha1 {
+    if let Some(want) = &job.hash {
         let got = hex::encode(h.finalize());
         if !got.eq_ignore_ascii_case(want) {
             let _ = tokio::fs::remove_file(&part).await;

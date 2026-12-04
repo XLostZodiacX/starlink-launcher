@@ -31,6 +31,17 @@ const USER_FILES: &[&str] = &[
     "config/glorycore_brew_skip_confirm",
 ];
 
+/// Modpacks are installed only from these Ed25519-signed manifests (made by celestia-update/tools/Sign.java),
+/// never from the API's verify list: the API is plain HTTP and its server could be hacked.
+const SIGNED_MANIFESTS: &[(&str, &str)] = &[(
+    "glory_academy_neo",
+    "https://github.com/XLostZodiacX/celestia-modlist/releases/download/modlist/manifest.json",
+)];
+const MANIFEST_KEY: [u8; 32] = [
+    0x72, 0x4b, 0x11, 0x85, 0x4d, 0xa0, 0x30, 0x69, 0x1a, 0x06, 0x9a, 0x9b, 0x76, 0x9b, 0x6b, 0xf4, 0x79, 0x9c, 0xa5, 0xd1, 0xff, 0xda, 0x88, 0x42,
+    0x65, 0x9a, 0x6f, 0x0f, 0xf5, 0xde, 0x87, 0xb0,
+];
+
 /// Top-level instance entries a heavy repair keeps: things the server can't give back.
 const KEEP_ON_WIPE: &[&str] = &["saves", "screenshots", "schematics", "options.txt"];
 
@@ -134,7 +145,7 @@ fn lib_job(root: &Path, lib: &Value, verify: bool) -> Option<Job> {
     Some(Job {
         url: url.into(),
         path: root.join("libraries").join(path),
-        sha1: art["sha1"].as_str().map(String::from),
+        hash: art["sha1"].as_str().map(String::from),
         size: art["size"].as_u64().unwrap_or(0),
         verify,
     })
@@ -178,7 +189,7 @@ async fn asset_jobs(c: &reqwest::Client, root: &Path, v: &Value) -> Result<Vec<J
             seen.insert(h).then(|| Job {
                 url: format!("https://resources.download.minecraft.net/{}/{h}", &h[..2]),
                 path: root.join("assets/objects").join(&h[..2]).join(h),
-                sha1: Some(h.into()),
+                hash: Some(h.into()),
                 size: o["size"].as_u64().unwrap_or(0),
                 verify: false,
             })
@@ -206,7 +217,7 @@ async fn java_jobs(c: &reqwest::Client, root: &Path, v: &Value, repair: bool, jo
         jobs.push(Job {
             url: raw["url"].as_str().context("java url")?.into(),
             path: dir.join(p),
-            sha1: raw["sha1"].as_str().map(String::from),
+            hash: raw["sha1"].as_str().map(String::from),
             size: raw["size"].as_u64().unwrap_or(0),
             verify: true, // only runs until the marker is written, and a swapped dll can have the right size
         });
@@ -226,11 +237,35 @@ fn mark_executable(runtime: &Path) {
     }
 }
 
-/// The modpack from the launcher API. Returns the set of mod file paths the server wants.
-async fn pack_jobs(c: &reqwest::Client, url: &str, game_dir: &Path, jobs: &mut Vec<Job>) -> Result<HashSet<PathBuf>> {
-    let list = net::get_json(c, url).await.context("โหลดรายการไฟล์ modpack ไม่ได้")?;
+fn verify_manifest(body: &Value, key: &[u8; 32]) -> Result<Vec<Value>> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let data = STANDARD.decode(body["data"].as_str().context("no data")?)?;
+    let sig = ed25519_dalek::Signature::from_slice(&STANDARD.decode(body["sig"].as_str().context("no sig")?)?)?;
+    ed25519_dalek::VerifyingKey::from_bytes(key)?.verify_strict(&data, &sig).map_err(|_| anyhow!("ลายเซ็นรายการไฟล์ modpack ไม่ถูกต้อง"))?;
+    let v: Value = serde_json::from_slice(&data)?;
+    Ok(v["files"].as_array().context("no files")?.clone())
+}
+
+#[test]
+fn manifest_signature_is_checked() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use ed25519_dalek::{Signer, SigningKey};
+    let sk = SigningKey::from_bytes(&[7; 32]);
+    let data = br#"{"files":[{"path":"mods/a.jar"}]}"#;
+    let body = |d: &[u8]| serde_json::json!({ "data": STANDARD.encode(d), "sig": STANDARD.encode(sk.sign(data).to_bytes()) });
+    let key = sk.verifying_key().to_bytes();
+    assert_eq!(verify_manifest(&body(data), &key).unwrap().len(), 1);
+    assert!(verify_manifest(&body(br#"{"files":[{"path":"mods/evil.jar"}]}"#), &key).is_err());
+    assert!(verify_manifest(&body(data), &MANIFEST_KEY).is_err());
+}
+
+/// The modpack from its signed manifest. Returns the set of mod file paths the server wants.
+async fn pack_jobs(c: &reqwest::Client, instance: &str, game_dir: &Path, jobs: &mut Vec<Job>) -> Result<HashSet<PathBuf>> {
+    let url = SIGNED_MANIFESTS.iter().find(|(n, _)| *n == instance).map(|(_, u)| *u).with_context(|| format!("modpack {instance} ไม่มีรายการไฟล์ที่เซ็นไว้"))?;
+    let body = net::get_json(c, url).await.context("โหลดรายการไฟล์ modpack ไม่ได้")?;
+    let list = verify_manifest(&body, &MANIFEST_KEY)?;
     let mut wanted = HashSet::new();
-    for f in list.as_array().context("รายการไฟล์ modpack ผิดรูปแบบ")? {
+    for f in &list {
         let rel = f["path"].as_str().unwrap_or_default();
         let Some(relp) = safe_rel(rel) else { continue };
         let dest = game_dir.join(&relp);
@@ -241,7 +276,7 @@ async fn pack_jobs(c: &reqwest::Client, url: &str, game_dir: &Path, jobs: &mut V
         jobs.push(Job {
             url: f["url"].as_str().context("modpack url")?.into(),
             path: dest,
-            sha1: f["hash"].as_str().map(String::from),
+            hash: Some(f["sha256"].as_str().context("modpack sha256")?.into()),
             size: f["size"].as_u64().unwrap_or(0),
             verify: true, // players and other launchers touch these, size alone isn't enough
         });
@@ -268,7 +303,7 @@ async fn install_neoforge(app: &AppHandle, c: &reqwest::Client, root: &Path, jav
     }
     let installer = root.join("cache").join(format!("neoforge-{build}-installer.jar"));
     let url = format!("https://maven.neoforged.net/releases/net/neoforged/neoforge/{build}/neoforge-{build}-installer.jar");
-    net::download_all(app, c, "กำลังโหลด NeoForge", vec![Job { url, path: installer.clone(), sha1: None, size: 0, verify: false }]).await?;
+    net::download_all(app, c, "กำลังโหลด NeoForge", vec![Job { url, path: installer.clone(), hash: None, size: 0, verify: false }]).await?;
 
     let profiles = root.join("launcher_profiles.json"); // the installer refuses to run without one
     if !profiles.exists() {
@@ -382,7 +417,7 @@ pub async fn prepare(app: &AppHandle, root: &Path, req: &Request, player: &Playe
     jobs.push(Job {
         url: vanilla["downloads"]["client"]["url"].as_str().context("no client url")?.into(),
         path: client_jar.clone(),
-        sha1: vanilla["downloads"]["client"]["sha1"].as_str().map(String::from),
+        hash: vanilla["downloads"]["client"]["sha1"].as_str().map(String::from),
         size: vanilla["downloads"]["client"]["size"].as_u64().unwrap_or(0),
         verify: req.repair,
     });
@@ -392,7 +427,7 @@ pub async fn prepare(app: &AppHandle, root: &Path, req: &Request, player: &Playe
         }
     }
     jobs.extend(asset_jobs(&c, root, &vanilla).await?);
-    let wanted = pack_jobs(&c, &req.verify_url, &game_dir, &mut jobs).await?;
+    let wanted = pack_jobs(&c, &req.instancename, &game_dir, &mut jobs).await?;
     if req.repair {
         jobs.iter_mut().for_each(|j| j.verify = true);
     }
